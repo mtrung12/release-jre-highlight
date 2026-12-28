@@ -262,10 +262,14 @@ jobs:
           for i in $(seq 25); do pgrep -f jre-highlight-server > /dev/null || exit 0; sleep 1; done
           pgrep -fl jre-highlight; echo "::error::the server goes on after the app was closed"; exit 1
 
-      # The whole suite, with the ffmpeg that ships.
+      # The whole suite, with the ffmpeg that ships. Never with the built-in Telegram keys in reach: these logs are public, and a
+      # failing test prints what it compared (GitHub hides a secret only when it is printed whole).
       - name: python tests
         timeout-minutes: 45
-        run: PATH="$PWD/desktop/build/bin:$PATH" uv run pytest -q --durations=15
+        run: |
+          rm -f jre_hl/_telegram_app.py
+          rm -rf jre_hl/__pycache__ .pack/pyi-work
+          PATH="$PWD/desktop/build/bin:$PATH" uv run pytest -q
 
       - name: the update feed is complete
         run: |
