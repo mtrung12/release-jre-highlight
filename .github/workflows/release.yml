@@ -1,0 +1,362 @@
+name: release
+
+# Builds JRE Highlight for Windows and macOS from the private source repo and publishes it here, where installed apps update from.
+#
+# Started by the source repo: a push to its `release` branch writes build.json here (the source commit and the build number).
+# The builds run in this public repo because its runners cost nothing; a private repo pays 2x a minute for Windows and 10x for macOS.
+# The source is read through a read-only deploy key. Installs see nothing until every file is up (a draft).
+# Run by hand (Actions > release > Run workflow) it only builds and checks: nothing is published.
+
+on:
+  push:
+    branches: [main]
+    paths: [build.json]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Source commit or branch to build (nothing is published)
+        required: true
+        default: main
+
+permissions:
+  contents: read
+
+env:
+  SOURCE: mtrung12/JRE_highlight
+  RELEASES_REPO: ${{ github.repository }}
+  UV_FROZEN: "1"          # uv.lock is the truth: never re-resolve in CI
+  UV_PYTHON: "3.12"
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: check-${{ github.event_name }}
+      cancel-in-progress: true
+    outputs:
+      sha: ${{ steps.ver.outputs.sha }}
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with: { path: feed, persist-credentials: false }
+      - name: which commit
+        id: ref
+        env:
+          INPUT: ${{ inputs.ref }}
+        run: |
+          ref="${INPUT:-$(jq -r .ref feed/build.json)}"
+          if ! [[ "$ref" =~ ^[A-Za-z0-9._/-]+$ ]]; then echo "::error::bad ref"; exit 1; fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ env.SOURCE }}
+          ref: ${{ steps.ref.outputs.ref }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          path: src
+      # <major>.<minor> from desktop/package.json, patch = the run number of the source repo's release workflow: always newer
+      # than the last build. A build by hand is .0: it is never published.
+      - name: version
+        id: ver
+        run: |
+          patch=0
+          if [ "$GITHUB_EVENT_NAME" = push ]; then patch=$(jq -r .run feed/build.json); fi
+          version="$(node -p "require('./src/desktop/package.json').version.split('.').slice(0,2).join('.')").$patch"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo "::error::bad version '$version'"; exit 1; fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git -C src rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "Building $version" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: src/frontend/package-lock.json
+      - run: npm --prefix src/frontend ci --no-audit --no-fund
+      - run: npm --prefix src/frontend run build        # tsc -b && vite build: type-checks the UI too
+      - name: no dead code in the UI (unused files, exports and dependencies)
+        run: npm --prefix src/frontend run deadcode
+      # These use only node built-ins: no `npm ci` in desktop/ (and no Electron download) needed.
+      - name: desktop tests
+        working-directory: src
+        run: node --test desktop/test/*.test.js
+      - name: frontend tests (contrast, phone numbers, sizes, episode picking)
+        working-directory: src
+        run: node --test frontend/tools/contrast.test.mjs frontend/tools/phone.test.mjs frontend/tools/size.test.mjs frontend/tools/pick.test.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: src/frontend/dist
+          retention-days: 1
+
+  python:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with: &source
+          repository: ${{ env.SOURCE }}
+          ref: ${{ needs.check.outputs.sha }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with: &dist { name: frontend-dist, path: frontend/dist }
+      - uses: astral-sh/setup-uv@v6
+      - name: python tests
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          uv sync
+          uv run pytest -q
+
+  windows:
+    needs: check
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with: *source
+      - uses: actions/download-artifact@v4
+        with: *dist
+      - uses: astral-sh/setup-uv@v6
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      # ffmpeg and yt-dlp: build.ps1 pins them and checks their SHA-256, cached or not.
+      - name: cache the bundled tools
+        uses: actions/cache@v4
+        with:
+          path: .pack/dl
+          key: dl-windows-${{ hashFiles('build.ps1') }}
+      - name: build the installer
+        shell: pwsh
+        env: &telegram  # the Telegram app of the build: scrambled into the server, never in the repository
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+        run: ./build.ps1 -Installer -SkipUi -Version "${{ needs.check.outputs.version }}"
+
+      - name: the bundled server starts
+        shell: pwsh
+        run: |
+          $dir = "dist/JRE Highlight/resources/server/jre-highlight-server"
+          $port = 47811
+          $p = Start-Process "$dir/jre-highlight-server.exe" -ArgumentList "serve", "--port", "$port" -WorkingDirectory $dir -PassThru
+          try {
+            $ok = $false
+            foreach ($i in 1..120) {
+              if ($p.HasExited) { throw "the server exited with code $($p.ExitCode)" }
+              try { if ((Invoke-RestMethod "http://127.0.0.1:$port/api/health" -TimeoutSec 2).ok) { $ok = $true; break } } catch { }
+              Start-Sleep -Seconds 1
+            }
+            if (-not $ok) { throw "nothing answered /api/health on port $port" }
+            "the bundled server is healthy"
+          } finally { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+
+      - name: the update feed is complete
+        shell: pwsh
+        run: |
+          $v = "${{ needs.check.outputs.version }}"
+          foreach ($f in "latest.yml", "jre-highlight-$v-win-x64.exe", "jre-highlight-$v-win-x64.exe.blockmap") {
+            if (-not (Test-Path "dist/$f")) { throw "dist/$f is missing" }
+          }
+          if (-not (Select-String -Path dist/latest.yml -SimpleMatch "version: $v" -Quiet)) { throw "latest.yml is not version $v" }
+          # Without it the installed app cannot look for updates (ENOENT app-update.yml).
+          $au = "dist/JRE Highlight/resources/app-update.yml"
+          if (-not (Test-Path -LiteralPath $au)) { throw "$au is missing: installed apps could not update" }
+          if (-not (Select-String -LiteralPath $au -SimpleMatch "repo: $($env:RELEASES_REPO.Split('/')[1])" -Quiet)) { throw "$au does not point at $env:RELEASES_REPO" }
+
+      - name: the bundled tools run
+        shell: pwsh
+        run: |
+          $bin = "dist/JRE Highlight/resources/bin"
+          # Take the first line afterwards: `| Select-Object -First 1` stops the program and spoils its exit code.
+          foreach ($t in @(@("ffmpeg.exe", "-version"), @("ffprobe.exe", "-version"), @("yt-dlp.exe", "--version"))) {
+            $out = & "$bin/$($t[0])" $t[1]
+            if ($LASTEXITCODE -ne 0) { throw "$($t[0]) does not run (exit code $LASTEXITCODE)" }
+            $out | Select-Object -First 1
+          }
+
+      # yt-dlp uses the app's own exe as its JavaScript runtime: the RunAsNode fuse must stay on.
+      # With the fuse off the exe would open the app instead of running the script, hence the time limit.
+      - name: the app runs as Node
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          $env:ELECTRON_RUN_AS_NODE = "1"
+          $node = (& "dist/JRE Highlight/JRE Highlight.exe" -e "console.log(process.versions.node)" | Out-String).Trim()
+          if ($node -notmatch '^\d+\.\d+\.\d+$') { throw "ELECTRON_RUN_AS_NODE did not print a Node version: '$node'" }
+          "Node $node"
+
+      # The installer is already compressed: store it as is (level 0), saves minutes.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-windows
+          path: |
+            dist/latest.yml
+            dist/*.exe
+            dist/*.exe.blockmap
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 3
+
+  macos:
+    needs: check
+    runs-on: macos-15
+    timeout-minutes: 75
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      APP: dist/mac-arm64/JRE Highlight.app
+    steps:
+      - uses: actions/checkout@v5
+        with: *source
+      - uses: actions/download-artifact@v4
+        with: *dist
+      - uses: astral-sh/setup-uv@v6
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - name: cache the bundled tools
+        uses: actions/cache@v4
+        with:
+          path: .pack/dl
+          key: dl-macos-${{ hashFiles('build-mac.sh') }}
+      - name: the updater replaces an app with the real macOS tools
+        run: node --test desktop/test/mac-update.test.js
+      - name: build the app
+        env: *telegram
+        run: ./build-mac.sh "$VERSION"
+
+      - name: the signature is whole and everything loads on macOS 14
+        run: |
+          codesign --verify --deep --strict "$APP"
+          find "$APP/Contents" -type f \( -name "*.so" -o -name "*.dylib" -o -perm -u+x \) -print0 | xargs -0 -n 1 otool -l 2>/dev/null |
+            awk '/^dist\/.*:$/ { f = $0 } $1 == "minos" && $2 + 0 > 14 { print "::error::" f " needs macOS " $2; bad = 1 } END { exit bad }'
+      - name: the bundled tools run
+        run: |
+          bin="$APP/Contents/Resources/bin"
+          "$bin/ffmpeg" -version | sed -n 1p
+          "$bin/ffprobe" -version | sed -n 1p
+          time "$bin/yt-dlp" --version
+          time "$bin/yt-dlp" --version
+          "$bin/whisper-cli" --help > /dev/null 2>&1
+          node=$(ELECTRON_RUN_AS_NODE=1 "$APP/Contents/MacOS/JRE Highlight" -e "console.log(process.versions.node)")
+          [[ "$node" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::the app does not run as Node: '$node'"; exit 1; }
+      - name: the app opens from the .dmg, works, and leaves nothing behind when it is closed
+        timeout-minutes: 5
+        run: |
+          mnt=$(mktemp -d); hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "dist/jre-highlight-$VERSION-mac-arm64.dmg" > /dev/null
+          ditto "$mnt/JRE Highlight.app" "/Applications/JRE Highlight.app"; hdiutil detach "$mnt" > /dev/null
+          logs() { tail -50 "$HOME/Library/Logs/JRE Highlight/server.log" || true; }
+          open "/Applications/JRE Highlight.app"
+          for i in $(seq 90); do curl -fs http://127.0.0.1:8790/api/health && break; sleep 1; done
+          curl -fs http://127.0.0.1:8790/api/health | grep -q "\"version\":\"$VERSION\"" || { logs; echo "::error::the app does not answer"; exit 1; }
+          curl -fs http://127.0.0.1:8790/ | grep -q "<div id=\"root\"" || { echo "::error::no page"; exit 1; }
+          init='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"1"}}}'
+          { echo "$init"; sleep 15; } | "/Applications/JRE Highlight.app/Contents/Resources/server/jre-highlight-server/jre-highlight-server" mcp | grep -q serverInfo || { echo "::error::the MCP server does not start"; exit 1; }
+          pkill -TERM -x "JRE Highlight"
+          for i in $(seq 25); do pgrep -f jre-highlight-server > /dev/null || exit 0; sleep 1; done
+          pgrep -fl jre-highlight; echo "::error::the server goes on after the app was closed"; exit 1
+
+      # The whole suite, with the ffmpeg that ships.
+      - name: python tests
+        timeout-minutes: 45
+        run: PATH="$PWD/desktop/build/bin:$PATH" uv run pytest -q --durations=15
+
+      - name: the update feed is complete
+        run: |
+          grep -q "^version: $VERSION$" dist/latest-mac.yml || { echo "::error::latest-mac.yml is not version $VERSION"; exit 1; }
+          node -e 'const { parseFeed } = require("./desktop/src/mac-update.js"); const f = parseFeed(require("fs").readFileSync("dist/latest-mac.yml", "utf8")); console.log(f.name); process.exit(f.name === process.argv[1] ? 0 : 1)' "jre-highlight-$VERSION-mac-arm64.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-macos
+          path: |
+            dist/latest-mac.yml
+            dist/*.dmg
+            dist/*.zip
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: [check, python, windows, macos]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    concurrency:
+      group: publish
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: installer-*
+          merge-multiple: true
+          path: out
+      # Draft first: installed apps only see a release once every file is uploaded.
+      - name: publish
+        shell: bash
+        run: |
+          tag="v$VERSION"
+          # One line per release, drafts included: id, draft (true/false), tag.
+          releases=$(gh api --paginate "repos/$RELEASES_REPO/releases?per_page=100" --jq '.[] | [.id, .draft, .tag_name] | @tsv')
+          # Never publish behind a newer release (a re-run of an old run): it would become "latest".
+          newest=$(awk -F'\t' '$2 == "false" && $3 ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ { print $3 }' <<<"$releases" | sort -V | tail -n 1)
+          if [ -n "$newest" ] && [ "$(printf '%s\n%s\n' "$newest" "$tag" | sort -V | tail -n 1)" != "$tag" ]; then
+            echo "::error::$newest is already published and is newer than $tag: nothing published"; exit 1
+          fi
+          # A re-run of this version: drop what the earlier attempt left (by id: a draft and a
+          # published release can carry the same tag).
+          while IFS=$'\t' read -r id draft name; do
+            if [ "$name" = "$tag" ]; then gh api -X DELETE "repos/$RELEASES_REPO/releases/$id" </dev/null; fi
+          done <<<"$releases"
+          gh api -X DELETE "repos/$RELEASES_REPO/git/refs/tags/$tag" >/dev/null 2>&1 || true
+          gh release create "$tag" out/* --repo "$RELEASES_REPO" --draft --title "JRE Highlight $VERSION" \
+            --notes "Windows: the .exe. Mac with an Apple chip (macOS 14 or newer): the .dmg."
+          gh release edit "$tag" --repo "$RELEASES_REPO" --draft=false --latest
+
+      # Keep only 2 releases: the one just published and the highest other version. Everything else goes: older releases, stale
+      # drafts and their tags. Newest by VERSION, not by date: the dates can be equal.
+      - name: prune old releases
+        shell: bash
+        run: |
+          tag="v$VERSION"
+          # The release just published must be in the list before anything is deleted.
+          found=""
+          for attempt in 1 2 3 4 5 6; do
+            releases=$(gh api --paginate "repos/$RELEASES_REPO/releases?per_page=100" --jq '.[] | [.id, .draft, .tag_name] | @tsv')
+            found=$(awk -F'\t' -v t="$tag" '$2 == "false" && $3 == t { print "yes" }' <<<"$releases")
+            if [ -n "$found" ]; then break; fi
+            sleep 5
+          done
+          if [ -z "$found" ]; then echo "::error::$tag is not in the release list: nothing deleted"; exit 1; fi
+          # The second one to keep: the highest published version that is not ours.
+          prev=$(awk -F'\t' -v t="$tag" '$2 == "false" && $3 != t && $3 ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ { print $3 }' <<<"$releases" | sort -V | tail -n 1)
+          echo "keeping $tag ${prev:-(no older release)}"
+          dropped=" "
+          while IFS=$'\t' read -r id draft name; do
+            if [ -z "$id" ]; then continue; fi
+            # The published releases of the two kept tags stay. A draft is never kept.
+            if [ "$draft" = "false" ] && { [ "$name" = "$tag" ] || [ "$name" = "$prev" ]; }; then continue; fi
+            echo "deleting release $name (id $id, draft=$draft)"
+            gh api -X DELETE "repos/$RELEASES_REPO/releases/$id" </dev/null
+            dropped="$dropped$name "
+          done <<<"$releases"
+          # Tags: those of the releases deleted above, plus version tags left over without a release.
+          refs=$(gh api --paginate "repos/$RELEASES_REPO/git/matching-refs/tags" --jq '.[].ref')
+          while read -r ref; do
+            name="${ref#refs/tags/}"
+            if [ -z "$name" ] || [ "$name" = "$tag" ] || [ "$name" = "$prev" ]; then continue; fi
+            if [[ "$name" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ || "$dropped" == *" $name "* ]]; then
+              echo "deleting tag $name"
+              gh api -X DELETE "repos/$RELEASES_REPO/git/refs/tags/$name" </dev/null
+            fi
+          done <<<"$refs"
